@@ -122,9 +122,8 @@ struct ThreadSanitizer {
 
   bool sanitizeFunction(Function &F, const TargetLibraryInfo &TLI);
 
-  llvm::GlobalVariable *L0FilterGlobal = nullptr;
-  llvm::GlobalVariable *LocalEpochGlobal = nullptr;
-  llvm::ArrayType *CacheArrayTy = nullptr;
+  FunctionCallee TsanL0CachePtr;
+  FunctionCallee TsanL0EpochPtr;
 
 private:
   // Internal Instruction wrapper that contains more information about the
@@ -154,6 +153,11 @@ private:
   void InsertRuntimeIgnores(Function &F);
   void emitEpochAdvance(IRBuilder<> &IRB, Instruction *InsertBefore);
   bool isSyncOrdering(AtomicOrdering Ord);
+
+  Value *getL0CacheBase(Function &F);
+  Value *getL0EpochBase(Function &F);
+  Value *L0CacheBase = nullptr; // cached per invocation of sanitizeFunction
+  Value *L0EpochBase = nullptr;
 
   Type *IntptrTy;
   FunctionCallee TsanFuncEntry;
@@ -211,28 +215,28 @@ PreservedAnalyses ModuleThreadSanitizerPass::run(Module &M,
   return PreservedAnalyses::none();
 }
 
+Value *ThreadSanitizer::getL0CacheBase(Function &F) {
+  if (L0CacheBase)
+    return L0CacheBase;
+  InstrumentationIRBuilder IRB(&F.getEntryBlock(),
+                               F.getEntryBlock().getFirstNonPHIIt());
+  L0CacheBase = IRB.CreateCall(TsanL0CachePtr, {});
+  return L0CacheBase;
+}
+
+Value *ThreadSanitizer::getL0EpochBase(Function &F) {
+  if (L0EpochBase)
+    return L0EpochBase;
+  InstrumentationIRBuilder IRB(&F.getEntryBlock(),
+                               F.getEntryBlock().getFirstNonPHIIt());
+  L0EpochBase = IRB.CreateCall(TsanL0EpochPtr, {});
+  return L0EpochBase;
+}
+
 void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
   const DataLayout &DL = M.getDataLayout();
   LLVMContext &Ctx = M.getContext();
   IntptrTy = DL.getIntPtrType(Ctx);
-
-  Type *Int64Ty = Type::getInt64Ty(Ctx);
-  CacheArrayTy = ArrayType::get(Int64Ty, 4096);
-  L0FilterGlobal = M.getGlobalVariable("TSanL0Filter");
-  if (!L0FilterGlobal) {
-    L0FilterGlobal = new GlobalVariable(
-        M, CacheArrayTy, false, GlobalValue::WeakODRLinkage,
-        ConstantAggregateZero::get(CacheArrayTy), "TSanL0Filter", nullptr,
-        GlobalValue::ThreadLocalMode::InitialExecTLSModel);
-  }
-
-  LocalEpochGlobal = M.getGlobalVariable("TSanLocalEpoch");
-  if (!LocalEpochGlobal) {
-    LocalEpochGlobal = new GlobalVariable(
-        M, Int64Ty, false, GlobalValue::WeakODRLinkage,
-        ConstantInt::get(Int64Ty, 1), "TSanLocalEpoch", nullptr,
-        GlobalValue::ThreadLocalMode::InitialExecTLSModel);
-  }
 
   IRBuilder<> IRB(Ctx);
   AttributeList Attr;
@@ -246,6 +250,14 @@ void ThreadSanitizer::initialize(Module &M, const TargetLibraryInfo &TLI) {
                                           IRB.getVoidTy());
   TsanIgnoreEnd =
       M.getOrInsertFunction("__tsan_ignore_thread_end", Attr, IRB.getVoidTy());
+
+  if (ClEnableL0Filter) {
+    TsanL0CachePtr =
+        M.getOrInsertFunction("__tsan_l0_cache_ptr", Attr, IRB.getPtrTy());
+    TsanL0EpochPtr =
+        M.getOrInsertFunction("__tsan_l0_epoch_ptr", Attr, IRB.getPtrTy());
+  }
+
   IntegerType *OrdTy = IRB.getInt32Ty();
   for (size_t i = 0; i < kNumberOfAccessSizes; ++i) {
     const unsigned ByteSize = 1U << i;
@@ -524,6 +536,10 @@ void ThreadSanitizer::InsertRuntimeIgnores(Function &F) {
 
 bool ThreadSanitizer::sanitizeFunction(Function &F,
                                        const TargetLibraryInfo &TLI) {
+  // Reset per-function cached L0 base pointers
+  L0CacheBase = nullptr;
+  L0EpochBase = nullptr;
+
   // This is required to prevent instrumenting call to __tsan_init from within
   // the module constructor.
   if (F.getName() == kTsanModuleCtorName)
@@ -623,10 +639,17 @@ bool ThreadSanitizer::sanitizeFunction(Function &F,
 void ThreadSanitizer::createWrappedTsanCall(Instruction *I,
                                             FunctionCallee TsanFuncToCall,
                                             Value *Addr, bool IsWrite) {
-  constexpr uint64_t CACHE_MASK = 0xFFF;
-  constexpr uint64_t ADDR_TAG_MASK = 0x03FFFFFFFFFF8000ULL;
+  constexpr uint64_t kL0CacheEntries = 1024;
+  constexpr uint64_t CACHE_MASK =
+      kL0CacheEntries - 1; // 0x3FF — index = addr bits [3,12]
+  constexpr uint64_t EPOCH_BITS =
+      13; // 3 (shift) + 10 (index) = tag starts at bit 13
+  constexpr uint64_t EPOCH_MASK = (1ULL << EPOCH_BITS) - 1; // 0x1FFF
   constexpr uint64_t WRITE_BIT_MASK = 0x8000000000000000ULL;
-  constexpr uint64_t IGNORE_WRITE_BIT_MASK = 0x7FFFFFFFFFFFFFFFULL;
+  constexpr uint64_t ADDR_TAG_MASK =
+      ~EPOCH_MASK &
+      ~WRITE_BIT_MASK; // bits [13,62] — contiguous with index, no gap
+  constexpr uint64_t IGNORE_WRITE_BIT_MASK = ~WRITE_BIT_MASK;
 
   BasicBlock *CheckBB = I->getParent();
   Function *ParentF = CheckBB->getParent();
@@ -634,24 +657,20 @@ void ThreadSanitizer::createWrappedTsanCall(Instruction *I,
   Type *Int64Ty = Type::getInt64Ty(Ctx);
   Type *Int32Ty = Type::getInt32Ty(Ctx);
 
-  // Split 1: Create the landing zone after the instrumentation
+  Value *CacheBase = getL0CacheBase(*ParentF); // ptr to thr->l0_cache[0]
+  Value *EpochPtr = getL0EpochBase(*ParentF);  // ptr to thr->local_epoch
+
   BasicBlock *MergeBB = CheckBB->splitBasicBlock(I, "tsan_merge");
-
-  // Split 2: Create the slow-path fallback block
   BasicBlock *MissBB = BasicBlock::Create(Ctx, "tsan_miss", ParentF, MergeBB);
-
-  // Delete the default unconditional branch instruction
   CheckBB->getTerminator()->eraseFromParent();
 
-  // --- EMIT CHECK BB LOGIC ---
   IRBuilder<> CheckBuilder(CheckBB);
   CheckBuilder.SetCurrentDebugLocation(I->getDebugLoc());
   Value *RawAddr = Addr;
-  if (RawAddr->getType()->isPointerTy()) {
+  if (RawAddr->getType()->isPointerTy())
     RawAddr = CheckBuilder.CreatePtrToInt(RawAddr, Int64Ty);
-  } else if (RawAddr->getType()->getIntegerBitWidth() < 64) {
+  else if (RawAddr->getType()->getIntegerBitWidth() < 64)
     RawAddr = CheckBuilder.CreateZExt(RawAddr, Int64Ty);
-  }
 
   Value *ShiftedAddr =
       CheckBuilder.CreateLShr(RawAddr, ConstantInt::get(Int64Ty, 3));
@@ -659,20 +678,20 @@ void ThreadSanitizer::createWrappedTsanCall(Instruction *I,
                                         ConstantInt::get(Int64Ty, CACHE_MASK));
   Value *Index32 = CheckBuilder.CreateTrunc(Index, Int32Ty);
 
-  Value *Gep = CheckBuilder.CreateGEP(CacheArrayTy, L0FilterGlobal,
-                                      {CheckBuilder.getInt32(0), Index32});
+  Value *Gep = CheckBuilder.CreateGEP(Int64Ty, CacheBase, Index32);
   Value *CachedEntry = CheckBuilder.CreateLoad(Int64Ty, Gep);
-  Value *LocalEpoch = CheckBuilder.CreateLoad(Int64Ty, LocalEpochGlobal);
+  Value *LocalEpoch = CheckBuilder.CreateLoad(Int64Ty, EpochPtr);
+  Value *MaskedEpoch =
+      CheckBuilder.CreateAnd(LocalEpoch, ConstantInt::get(Int64Ty, EPOCH_MASK));
 
   Value *TaggedAddr =
       CheckBuilder.CreateAnd(RawAddr, ConstantInt::get(Int64Ty, ADDR_TAG_MASK));
-  Value *Expected = CheckBuilder.CreateOr(TaggedAddr, LocalEpoch);
-  if (IsWrite) {
+  Value *Expected = CheckBuilder.CreateOr(TaggedAddr, MaskedEpoch);
+  if (IsWrite)
     Expected = CheckBuilder.CreateOr(Expected,
                                      ConstantInt::get(Int64Ty, WRITE_BIT_MASK));
-  }
 
-  Value *IsHit = nullptr;
+  Value *IsHit;
   if (!IsWrite) {
     Value *XorRes = CheckBuilder.CreateXor(CachedEntry, Expected);
     Value *MaskedRes = CheckBuilder.CreateAnd(
@@ -684,15 +703,10 @@ void ThreadSanitizer::createWrappedTsanCall(Instruction *I,
   }
   CheckBuilder.CreateCondBr(IsHit, MergeBB, MissBB);
 
-  // --- EMIT MISS BB LOGIC ---
   IRBuilder<> MissBuilder(MissBB);
   MissBuilder.SetCurrentDebugLocation(I->getDebugLoc());
-
-  // Call the function pointer that TSan generated natively
   MissBuilder.CreateCall(TsanFuncToCall, Addr);
-
-  Value *GepMiss = MissBuilder.CreateGEP(CacheArrayTy, L0FilterGlobal,
-                                         {MissBuilder.getInt32(0), Index32});
+  Value *GepMiss = MissBuilder.CreateGEP(Int64Ty, CacheBase, Index32);
   MissBuilder.CreateStore(Expected, GepMiss);
   MissBuilder.CreateBr(MergeBB);
 }
@@ -705,9 +719,6 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
                         : cast<LoadInst>(II.Inst)->getPointerOperand();
   Type *OrigTy = getLoadStoreType(II.Inst);
 
-  // swifterror memory addresses are mem2reg promoted by instruction selection.
-  // As such they cannot have regular uses like an instrumentation function and
-  // it makes no sense to track them as memory.
   if (Addr->isSwiftError())
     return false;
 
@@ -717,15 +728,11 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
   if (IsWrite && isVtableAccess(II.Inst)) {
     LLVM_DEBUG(dbgs() << "  VPTR : " << *II.Inst << "\n");
     Value *StoredValue = cast<StoreInst>(II.Inst)->getValueOperand();
-    // StoredValue may be a vector type if we are storing several vptrs at once.
-    // In this case, just take the first element of the vector since this is
-    // enough to find vptr races.
     if (isa<VectorType>(StoredValue->getType()))
       StoredValue = IRB.CreateExtractElement(
           StoredValue, ConstantInt::get(IRB.getInt32Ty(), 0));
     if (StoredValue->getType()->isIntegerTy())
       StoredValue = IRB.CreateIntToPtr(StoredValue, IRB.getPtrTy());
-    // Call TsanVptrUpdate.
     IRB.CreateCall(TsanVptrUpdate, {Addr, StoredValue});
     NumInstrumentedVtableWrites++;
     return true;
@@ -764,8 +771,8 @@ bool ThreadSanitizer::instrumentLoadOrStore(const InstructionInfo &II,
       OnAccessFunc = IsWrite ? TsanUnalignedWrite[Idx] : TsanUnalignedRead[Idx];
   }
 
-  // ========================= MODIFICATION ===========================
-  if (ClEnableL0Filter) {
+  const bool SkipL0 = IsVolatile || IsCompoundRW;
+  if (ClEnableL0Filter && !SkipL0) {
     createWrappedTsanCall(II.Inst, OnAccessFunc, Addr, IsWrite);
   } else {
     IRB.CreateCall(OnAccessFunc, Addr);
@@ -848,7 +855,7 @@ bool ThreadSanitizer::instrumentAtomic(Instruction *I, const DataLayout &DL) {
     if (Idx < 0)
       return false;
     Value *Args[] = {Addr, createOrdering(&IRB, LI->getOrdering())};
-    if (isSyncOrdering(LI->getOrdering())) {
+    if (isSyncOrdering(LI->getOrdering()) && ClEnableL0Filter) {
       emitEpochAdvance(IRB, I);
     }
 
@@ -868,7 +875,7 @@ bool ThreadSanitizer::instrumentAtomic(Instruction *I, const DataLayout &DL) {
     Value *Args[] = {Addr,
                      IRB.CreateBitOrPointerCast(SI->getValueOperand(), Ty),
                      createOrdering(&IRB, SI->getOrdering())};
-    if (isSyncOrdering(SI->getOrdering())) {
+    if (isSyncOrdering(SI->getOrdering()) && ClEnableL0Filter) {
       emitEpochAdvance(IRB, I);
     }
 
@@ -889,7 +896,7 @@ bool ThreadSanitizer::instrumentAtomic(Instruction *I, const DataLayout &DL) {
     Value *Val = RMWI->getValOperand();
     Value *Args[] = {Addr, IRB.CreateBitOrPointerCast(Val, Ty),
                      createOrdering(&IRB, RMWI->getOrdering())};
-    if (isSyncOrdering(RMWI->getOrdering())) {
+    if (isSyncOrdering(RMWI->getOrdering()) && ClEnableL0Filter) {
       emitEpochAdvance(IRB, I);
     }
 
@@ -912,8 +919,9 @@ bool ThreadSanitizer::instrumentAtomic(Instruction *I, const DataLayout &DL) {
     Value *Args[] = {Addr, CmpOperand, NewOperand,
                      createOrdering(&IRB, CASI->getSuccessOrdering()),
                      createOrdering(&IRB, CASI->getFailureOrdering())};
-    if (isSyncOrdering(CASI->getSuccessOrdering()) ||
-        isSyncOrdering(CASI->getFailureOrdering())) {
+    if ((isSyncOrdering(CASI->getSuccessOrdering()) ||
+         isSyncOrdering(CASI->getFailureOrdering())) &&
+        ClEnableL0Filter) {
       emitEpochAdvance(IRB, I);
     }
 
@@ -936,7 +944,7 @@ bool ThreadSanitizer::instrumentAtomic(Instruction *I, const DataLayout &DL) {
     FunctionCallee F = FI->getSyncScopeID() == SyncScope::SingleThread
                            ? TsanAtomicSignalFence
                            : TsanAtomicThreadFence;
-    if (FI->getSyncScopeID() != SyncScope::SingleThread) {
+    if (FI->getSyncScopeID() != SyncScope::SingleThread && ClEnableL0Filter) {
       emitEpochAdvance(IRB, I);
     }
 
@@ -974,33 +982,36 @@ void ThreadSanitizer::emitEpochAdvance(IRBuilder<> &IRB,
   Type *Int64Ty = Type::getInt64Ty(Ctx);
   Function *ParentF = InsertBefore->getParent()->getParent();
 
+  Value *EpochPtr = getL0EpochBase(*ParentF);
+  Value *CacheBase = getL0CacheBase(*ParentF);
+
+  constexpr uint64_t EPOCH_MAX = 0x3FFFF;
+
   BasicBlock *CurBB = InsertBefore->getParent();
   BasicBlock *MergeBB = CurBB->splitBasicBlock(InsertBefore, "epoch_merge");
   BasicBlock *RolloverBB =
       BasicBlock::Create(Ctx, "epoch_rollover", ParentF, MergeBB);
   BasicBlock *NormalBB =
       BasicBlock::Create(Ctx, "epoch_normal", ParentF, MergeBB);
-
   CurBB->getTerminator()->eraseFromParent();
 
   IRBuilder<> HeadB(CurBB);
-  Value *CurEpoch = HeadB.CreateLoad(Int64Ty, LocalEpochGlobal, "epoch.cur");
+  Value *CurEpoch = HeadB.CreateLoad(Int64Ty, EpochPtr, "epoch.cur");
   Value *NewEpoch =
       HeadB.CreateAdd(CurEpoch, ConstantInt::get(Int64Ty, 1), "epoch.next");
   Value *NeedsRollover = HeadB.CreateICmpUGT(
-      NewEpoch, ConstantInt::get(Int64Ty, 0x7FFF), "epoch.rollover");
+      NewEpoch, ConstantInt::get(Int64Ty, EPOCH_MAX), "epoch.rollover");
   HeadB.CreateCondBr(NeedsRollover, RolloverBB, NormalBB);
 
-  // Rare path: zero the whole cache array and reset epoch to 1.
+  // Rare path: zero the whole 1024-entry cache and reset epoch to 1.
   IRBuilder<> RB(RolloverBB);
-  RB.CreateMemSet(L0FilterGlobal, RB.getInt8(0), RB.getInt64(4096 * 8),
+  RB.CreateMemSet(CacheBase, RB.getInt8(0), RB.getInt64(1024 * 8),
                   MaybeAlign(8));
-  RB.CreateStore(ConstantInt::get(Int64Ty, 1), LocalEpochGlobal);
+  RB.CreateStore(ConstantInt::get(Int64Ty, 1), EpochPtr);
   RB.CreateBr(MergeBB);
 
-  // Common path: just store the incremented epoch.
   IRBuilder<> NB(NormalBB);
-  NB.CreateStore(NewEpoch, LocalEpochGlobal);
+  NB.CreateStore(NewEpoch, EpochPtr);
   NB.CreateBr(MergeBB);
   IRB.SetInsertPoint(InsertBefore);
 }

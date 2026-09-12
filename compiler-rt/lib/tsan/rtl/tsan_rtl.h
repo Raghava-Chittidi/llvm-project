@@ -248,7 +248,12 @@ struct alignas(SANITIZER_CACHE_LINE_SIZE) ThreadState {
 
   AdaptiveDelayState adaptive_delay_state;
 
+  void* l0_cache;
+  u64 local_epoch;
+
   explicit ThreadState(Tid tid);
+
+  ~ThreadState();
 };
 
 #if !SANITIZER_GO
