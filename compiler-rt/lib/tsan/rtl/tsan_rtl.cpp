@@ -423,10 +423,6 @@ ThreadState::ThreadState(Tid tid)
   CHECK_EQ(reinterpret_cast<uptr>(this) % SANITIZER_CACHE_LINE_SIZE, 0);
 #if !SANITIZER_GO
   // C/C++ uses fixed size shadow stack.
-  l0_cache = (void*)InternalAlloc(1024 * sizeof(u64));
-  internal_memset(l0_cache, 0, 1024 * sizeof(u64));
-  local_epoch = 1;
-
   const int kInitStackSize = kShadowStackSize;
   shadow_stack = static_cast<uptr*>(
       MmapNoReserveOrDie(kInitStackSize * sizeof(uptr), "shadow stack"));
@@ -439,15 +435,6 @@ ThreadState::ThreadState(Tid tid)
 #endif
   shadow_stack_pos = shadow_stack;
   shadow_stack_end = shadow_stack + kInitStackSize;
-}
-
-ThreadState::~ThreadState() {
-#if !SANITIZER_GO
-  if (l0_cache) {
-    InternalFree(l0_cache);
-    l0_cache = nullptr;
-  }
-#endif
 }
 
 #if !SANITIZER_GO

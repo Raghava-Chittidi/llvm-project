@@ -51,7 +51,6 @@
 
 extern "C" {
 void __tsan_l0_advance_epoch();
-void __tsan_l0_warmup_thread();
 }
 
 #if SANITIZER_WORDSIZE != 64
@@ -248,12 +247,9 @@ struct alignas(SANITIZER_CACHE_LINE_SIZE) ThreadState {
 
   AdaptiveDelayState adaptive_delay_state;
 
-  void* l0_cache;
-  u64 local_epoch;
-
   explicit ThreadState(Tid tid);
 
-  ~ThreadState();
+  ~ThreadState() = default;
 };
 
 #if !SANITIZER_GO
